@@ -82,5 +82,6 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
         Reminders.rescheduleAll(ctx)
         TasksWidget.refresh(ctx)
+        EveningCheck.schedule(ctx)
     }
 }

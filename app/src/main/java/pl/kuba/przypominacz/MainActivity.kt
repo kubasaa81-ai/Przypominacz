@@ -104,6 +104,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.m_date).text = Fmt.headerDate()
         load()
         TasksWidget.refresh(this)
+        EveningCheck.schedule(this)
         // Automatyczne odświeżenie wydarzeń z Google przy każdym otwarciu
         if (CalendarImport.hasPermission(this) && CalendarImport.selected(this).isNotEmpty()) {
             runImport(CalendarImport.selected(this), silent = true)
@@ -131,39 +132,78 @@ class MainActivity : AppCompatActivity() {
         Reminders.createChannel(this)
         val problem = Reminders.soundProblem(this)
         val cur = CalendarImport.googleRemind(this)
-        val curLabel = Fmt.REMIND_LABELS[Fmt.remindIndex(cur)]
-        val msg = buildString {
-            if (problem != null) append("⚠ ").append(problem).append("\nDotknij „Ustawienia telefonu” i włącz dźwięk.\n\n")
-            append("Wydarzenia z Kalendarza Google: ").append(curLabel.lowercase(Fmt.PL)).append(".\n")
-            append("Własne wpisy: przypomnienie ustawiasz przy każdym wpisie.\n\n")
-            append("Samsung: Ustawienia → Aplikacje → Przypominacz → Bateria → „Bez ograniczeń”, ")
-            append("inaczej przypomnienia mogą się spóźniać.")
-        }
+        val googleLabel = Fmt.REMIND_LABELS[Fmt.remindIndex(cur)].lowercase(Fmt.PL)
+
+        val items = ArrayList<Pair<String, () -> Unit>>()
+        if (problem != null) items.add("⚠ $problem – napraw" to { openPhoneSettings() })
+        items.add("▶ Test dźwięku" to {
+            if (Build.VERSION.SDK_INT >= 33 &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
+            } else {
+                Reminders.showTest(this)
+            }
+        })
+        items.add("❓ Pytanie „Czy wykonano?” następnego dnia: ${EveningCheck.label(this)}" to { chooseCheckTime() })
+        items.add("📥 Wydarzenia z Google – przypomnienie: $googleLabel" to { chooseGoogleRemind() })
+        items.add("⚙ Ustawienia powiadomień telefonu" to { openPhoneSettings() })
+
         AlertDialog.Builder(this)
             .setTitle("🔔 Przypomnienia")
-            .setMessage(msg)
-            .setPositiveButton("▶ Test dźwięku") { _, _ ->
-                if (Build.VERSION.SDK_INT >= 33 &&
-                    ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                    != PackageManager.PERMISSION_GRANTED
-                ) {
-                    ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
-                } else {
-                    Reminders.showTest(this)
-                }
-            }
-            .setNeutralButton("Google: kiedy?") { _, _ -> chooseGoogleRemind() }
-            .setNegativeButton("Ustawienia telefonu") { _, _ ->
-                val i = Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+            .setItems(items.map { it.first }.toTypedArray()) { _, w -> items[w].second() }
+            .setNegativeButton("Zamknij", null)
+            .show()
+    }
+
+    private fun openPhoneSettings() {
+        val i = Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName)
+            .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, Reminders.CHANNEL)
+        try { startActivity(i) } catch (e: Exception) {
+            startActivity(
+                Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                     .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName)
-                    .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, Reminders.CHANNEL)
-                try { startActivity(i) } catch (e: Exception) {
-                    startActivity(
-                        Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName)
-                    )
+            )
+        }
+    }
+
+    /** O której następnego dnia pytać o nieodhaczone wpisy. */
+    private fun chooseCheckTime() {
+        val labels = arrayOf("7:00", "8:00", "9:00", "10:00", "Inna godzina…", "Wyłącz", "▶ Sprawdź teraz")
+        AlertDialog.Builder(this)
+            .setTitle("❓ Czy wykonano? – kiedy pytać")
+            .setItems(labels) { _, w ->
+                when (w) {
+                    in 0..3 -> {
+                        EveningCheck.setMinutes(this, (7 + w) * 60)
+                        Toast.makeText(this, "Codziennie o ${EveningCheck.label(this)} zapytam o nieodhaczone z wcześniej", Toast.LENGTH_LONG).show()
+                    }
+                    4 -> {
+                        val m = EveningCheck.minutes(this).let { if (it < 0) 8 * 60 else it }
+                        val picker = com.google.android.material.timepicker.MaterialTimePicker.Builder()
+                            .setTimeFormat(com.google.android.material.timepicker.TimeFormat.CLOCK_24H)
+                            .setHour(m / 60).setMinute(m % 60)
+                            .setTitleText("Godzina pytania")
+                            .build()
+                        picker.addOnPositiveButtonClickListener {
+                            EveningCheck.setMinutes(this, picker.hour * 60 + picker.minute)
+                            Toast.makeText(this, "Codziennie o ${EveningCheck.label(this)}", Toast.LENGTH_LONG).show()
+                        }
+                        picker.show(supportFragmentManager, "checktime")
+                    }
+                    5 -> {
+                        EveningCheck.setMinutes(this, -1)
+                        Toast.makeText(this, "Pytanie „Czy wykonano?” wyłączone", Toast.LENGTH_SHORT).show()
+                    }
+                    else -> {
+                        val n = EveningCheck.showQuestions(this)
+                        if (n == 0) Toast.makeText(this, "Wszystko z wcześniej jest odhaczone 👍", Toast.LENGTH_LONG).show()
+                    }
                 }
             }
+            .setNegativeButton("Anuluj", null)
             .show()
     }
 
