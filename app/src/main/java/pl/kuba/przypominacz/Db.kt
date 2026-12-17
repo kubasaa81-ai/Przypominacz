@@ -272,6 +272,41 @@ class Db private constructor(ctx: Context) :
     }
 
     /** Przyszłe wpisy pobrane z Kalendarza Google (do synchronizacji). */
+    fun allTasks() = query(null, null)
+
+    /** Wpisy przywrócone z kopii, które czekają na połączenie z wydarzeniem w Google. */
+    fun relinkCandidate(title: String, day: Long, minutes: Int): Task? =
+        query("ext=? AND title=? AND day=? AND minutes=?",
+            arrayOf(Backup.RELINK, title, day.toString(), minutes.toString())).firstOrNull()
+
+    /** Zastępuje wszystkie dane (przywracanie z kopii zapasowej). */
+    fun replaceAll(tasks: List<Task>, cats: List<Category>, dict: List<DictItem>) {
+        val w = writableDatabase
+        w.beginTransaction()
+        try {
+            w.delete("tasks", null, null)
+            if (cats.isNotEmpty()) {
+                w.delete("categories", null, null)
+                cats.forEach { c ->
+                    w.insert("categories", null, ContentValues().apply {
+                        put("id", c.id); put("name", c.name); put("emoji", c.emoji)
+                        put("color", c.color); put("sort", c.sort)
+                    })
+                }
+            }
+            w.delete("dict", null, null)
+            dict.forEach { d ->
+                w.insertWithOnConflict("dict", null, ContentValues().apply {
+                    put("cat", d.cat); put("text", d.text); put("place", d.place)
+                }, SQLiteDatabase.CONFLICT_IGNORE)
+            }
+            tasks.forEach { t -> t.id = 0; t.id = w.insert("tasks", null, values(t)) }
+            w.setTransactionSuccessful()
+        } finally {
+            w.endTransaction()
+        }
+    }
+
     fun importedFrom(today: Long) = query("ext LIKE 'g:%' AND day>=?", arrayOf(today.toString()))
 
     /** Wpisy utworzone w aplikacji (nie z Google), od dziś, niezrobione. */

@@ -10,6 +10,7 @@ import android.view.View
 import android.widget.CalendarView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -40,6 +41,87 @@ class MainActivity : AppCompatActivity() {
     private lateinit var googleBtn: MaterialButton
 
     private val worker = Executors.newSingleThreadExecutor()
+    private lateinit var backupBtn: MaterialButton
+    private var restoreOffered = false
+
+    /** Systemowe okno „Zapisz jako” – tu wybierasz Dysk Google. */
+    private val pickBackupPlace = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        if (!Backup.setTarget(this, uri)) {
+            AlertDialog.Builder(this)
+                .setTitle("Nie da się tam zapisywać na stałe")
+                .setMessage("Wybierz proszę Dysk Google (w oknie zapisu: ☰ → Dysk).")
+                .setPositiveButton("OK", null)
+                .show()
+            return@registerForActivityResult
+        }
+        worker.execute {
+            val err = Backup.writeNow(applicationContext)
+            runOnUiThread {
+                updateBackupButton()
+                AlertDialog.Builder(this)
+                    .setTitle(if (err == null) "💾 Kopia zapasowa włączona" else "⚠ Nie udało się zapisać kopii")
+                    .setMessage(
+                        if (err == null) "Kopia zapisała się w wybranym miejscu.\n\n" +
+                            "Od teraz po każdej zmianie aktualizuje się sama. Po resecie lub zmianie telefonu " +
+                            "zainstaluj aplikację i wybierz „Przywróć z kopii”."
+                        else "Błąd: $err\n\nSpróbuj wybrać inne miejsce (najlepiej Dysk Google)."
+                    )
+                    .setPositiveButton("OK", null)
+                    .show()
+            }
+        }
+    }
+
+    /** Systemowe okno „Otwórz” – wybór pliku kopii do przywrócenia. */
+    private val pickRestoreFile = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        val json = try {
+            contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+        } catch (e: Exception) { null }
+        val info = json?.let { Backup.peek(it) }
+        if (json == null || info == null) {
+            Toast.makeText(this, "To nie jest plik kopii Przypominacza", Toast.LENGTH_LONG).show()
+            return@registerForActivityResult
+        }
+        val date = java.text.SimpleDateFormat("d.MM.yyyy, HH:mm", Fmt.PL).format(java.util.Date(info.saved))
+        AlertDialog.Builder(this)
+            .setTitle("♻ Przywrócić z kopii?")
+            .setMessage(
+                "Kopia z: $date\nWpisów: ${info.tasks}\n\n" +
+                    "Obecne wpisy w aplikacji zostaną zastąpione wpisami z kopii."
+            )
+            .setPositiveButton("Przywróć") { _, _ ->
+                worker.execute {
+                    val n = try { Backup.restore(applicationContext, json) } catch (e: Exception) { -1 }
+                    // dalej kopiuj do tego samego pliku, jeśli się da
+                    if (Backup.uri(applicationContext) == null) Backup.setTarget(applicationContext, uri)
+                    runOnUiThread {
+                        load()
+                        updateBackupButton()
+                        updateGoogleButton()
+                        if (n < 0) {
+                            Toast.makeText(this, "Nie udało się przywrócić kopii", Toast.LENGTH_LONG).show()
+                        } else {
+                            AlertDialog.Builder(this)
+                                .setTitle("✓ Przywrócono: ${Fmt.countLabel(n)}")
+                                .setMessage(
+                                    "Jeśli korzystasz z Kalendarza Google, połącz go ponownie (przycisk na górze) – " +
+                                        "wpisy połączą się z wydarzeniami bez tworzenia duplikatów."
+                                )
+                                .setPositiveButton("OK", null)
+                                .show()
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("Anuluj", null)
+            .show()
+    }
     @Volatile private var importing = false
 
     companion object {
@@ -90,6 +172,8 @@ class MainActivity : AppCompatActivity() {
         googleBtn = findViewById(R.id.m_google)
         googleBtn.setOnClickListener { startGoogleImport() }
         findViewById<MaterialButton>(R.id.m_sound).setOnClickListener { soundSettings() }
+        backupBtn = findViewById(R.id.m_backup)
+        backupBtn.setOnClickListener { backupMenu() }
 
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -105,6 +189,8 @@ class MainActivity : AppCompatActivity() {
         load()
         TasksWidget.refresh(this)
         EveningCheck.schedule(this)
+        updateBackupButton()
+        offerRestoreIfEmpty()
         // Automatyczne odświeżenie wydarzeń z Google przy każdym otwarciu
         if (CalendarImport.hasPermission(this) && CalendarImport.selected(this).isNotEmpty()) {
             runImport(CalendarImport.selected(this), silent = true)
@@ -154,6 +240,85 @@ class MainActivity : AppCompatActivity() {
             .setTitle("🔔 Przypomnienia")
             .setItems(items.map { it.first }.toTypedArray()) { _, w -> items[w].second() }
             .setNegativeButton("Zamknij", null)
+            .show()
+    }
+
+    // ---------- Kopia zapasowa ----------
+
+    private fun updateBackupButton() {
+        val on = Backup.uri(this) != null
+        val err = Backup.lastError(this)
+        val (text, color) = when {
+            !on -> "⚠  Brak kopii zapasowej – dotknij, aby zabezpieczyć wpisy" to 0xFFE53935.toInt()
+            err != null -> "⚠  Kopia nie zapisała się – dotknij" to 0xFFEF6C00.toInt()
+            else -> "💾  Kopia na Dysku: " + Backup.lastLabel(this) to 0xFF2E7D32.toInt()
+        }
+        backupBtn.text = text
+        backupBtn.backgroundTintList = ColorStateList.valueOf(color)
+    }
+
+    private fun backupMenu() {
+        val on = Backup.uri(this) != null
+        val items = ArrayList<Pair<String, () -> Unit>>()
+        items.add((if (on) "📁 Zmień miejsce kopii" else "📁 Włącz kopię – wybierz Dysk Google") to {
+            Toast.makeText(this, "Wybierz Dysk Google (☰ → Dysk) i dotknij Zapisz", Toast.LENGTH_LONG).show()
+            pickBackupPlace.launch(Backup.FILE_NAME)
+        })
+        if (on) items.add("💾 Zapisz kopię teraz" to {
+            worker.execute {
+                val err = Backup.writeNow(applicationContext)
+                runOnUiThread {
+                    updateBackupButton()
+                    Toast.makeText(this, if (err == null) "Kopia zapisana ✓" else "Błąd: $err", Toast.LENGTH_LONG).show()
+                }
+            }
+        })
+        items.add("♻ Przywróć z kopii (po resecie / nowym telefonie)" to {
+            pickRestoreFile.launch(arrayOf("application/json", "application/octet-stream", "text/plain", "*/*"))
+        })
+        if (on) items.add("✗ Wyłącz automatyczną kopię" to {
+            Backup.clearTarget(this)
+            updateBackupButton()
+        })
+        val msg = if (on) "Ostatnia kopia: " + Backup.lastLabel(this) +
+            (Backup.lastError(this)?.let { "\n⚠ Ostatni błąd: $it" } ?: "") +
+            "\n\nKopia aktualizuje się sama po każdej zmianie."
+        else "Teraz wpisy są tylko w telefonie – reset albo zmiana telefonu je kasuje.\n\n" +
+            "Włącz kopię na Dysku Google: zawiera wszystkie wpisy, odhaczenia, rodzaje, słowniki i ustawienia."
+        AlertDialog.Builder(this)
+            .setTitle("💾 Kopia zapasowa")
+            .setMessage(msg)
+            .setPositiveButton(items[0].first) { _, _ -> items[0].second() }
+            .setNegativeButton("Zamknij", null)
+            .setNeutralButton("Więcej…") { _, _ ->
+                AlertDialog.Builder(this)
+                    .setTitle("💾 Kopia zapasowa")
+                    .setItems(items.map { it.first }.toTypedArray()) { _, w -> items[w].second() }
+                    .setNegativeButton("Zamknij", null)
+                    .show()
+            }
+            .show()
+    }
+
+    /** Pusta aplikacja bez ustawionej kopii (np. po resecie) → zaproponuj przywrócenie. */
+    private fun offerRestoreIfEmpty() {
+        if (restoreOffered || Backup.uri(this) != null) return
+        if (Db.get(this).allTasks().isNotEmpty()) return
+        restoreOffered = true
+        AlertDialog.Builder(this)
+            .setTitle("Masz kopię zapasową?")
+            .setMessage(
+                "Jeśli wcześniej zapisywałeś kopię Przypominacza (np. na Dysku Google), możesz teraz przywrócić wszystkie wpisy.\n\n" +
+                    "Jeśli nie – włącz kopię, żeby po resecie telefonu nic już nie zginęło."
+            )
+            .setPositiveButton("♻ Przywróć") { _, _ ->
+                pickRestoreFile.launch(arrayOf("application/json", "application/octet-stream", "text/plain", "*/*"))
+            }
+            .setNeutralButton("💾 Włącz kopię") { _, _ ->
+                Toast.makeText(this, "Wybierz Dysk Google (☰ → Dysk) i dotknij Zapisz", Toast.LENGTH_LONG).show()
+                pickBackupPlace.launch(Backup.FILE_NAME)
+            }
+            .setNegativeButton("Później", null)
             .show()
     }
 
@@ -315,7 +480,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val labels = writable.map { c ->
-            if (c.account.isNotBlank() && c.account != c.name) "${c.name}\n${c.account}" else c.name
+            val base = if (c.account.isNotBlank() && c.account != c.name) "${c.name}\n${c.account}" else c.name
+            if (c.isGoogle) "✅ $base" else "⚠ $base\n(tylko w telefonie – znika po resecie)"
         } + "Nie zapisuj do Google"
 
         val saved = CalendarImport.target(this)
@@ -333,7 +499,19 @@ class MainActivity : AppCompatActivity() {
             .setSingleChoiceItems(labels.toTypedArray(), choice) { _, which -> choice = which }
             .setPositiveButton("Gotowe") { _, _ ->
                 val target = if (choice in writable.indices) writable[choice].id else -1L
-                finishSetup(ids, target)
+                if (choice in writable.indices && !writable[choice].isGoogle) {
+                    AlertDialog.Builder(this)
+                        .setTitle("⚠ To nie jest kalendarz Google")
+                        .setMessage(
+                            "Ten kalendarz jest tylko w telefonie – po resecie wpisy znikną. " +
+                                "Wybierz kalendarz z ✅ (Twoje konto Google)."
+                        )
+                        .setPositiveButton("Wybiorę inny") { _, _ -> chooseTarget(cals, ids) }
+                        .setNegativeButton("Zostaw mimo to") { _, _ -> finishSetup(ids, target) }
+                        .show()
+                } else {
+                    finishSetup(ids, target)
+                }
             }
             .setNegativeButton("Anuluj", null)
             .show()

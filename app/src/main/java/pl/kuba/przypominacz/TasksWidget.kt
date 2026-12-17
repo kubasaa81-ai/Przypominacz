@@ -125,6 +125,7 @@ class TasksWidget : AppWidgetProvider() {
         fun monthOffset(ctx: Context, wid: Int) = prefs(ctx).getInt("m_$wid", 0)
 
         fun refresh(ctx: Context) {
+            Backup.schedule(ctx)
             val mgr = AppWidgetManager.getInstance(ctx)
             val ids = mgr.getAppWidgetIds(ComponentName(ctx, TasksWidget::class.java))
             if (ids.isEmpty()) return

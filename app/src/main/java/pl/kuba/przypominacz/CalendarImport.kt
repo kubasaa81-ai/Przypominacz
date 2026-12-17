@@ -329,6 +329,18 @@ object CalendarImport {
                     old = db.byExt(ext)
                 }
                 if (old == null) {
+                    // wpis przywrócony z kopii → podłącz do tego wydarzenia zamiast tworzyć nowy
+                    val r = db.relinkCandidate(title, day, minutes)
+                    if (r != null) {
+                        r.ext = ext
+                        r.place = place
+                        r.notes = notes
+                        db.save(r)
+                        Reminders.schedule(ctx, r)
+                        old = r
+                    }
+                }
+                if (old == null) {
                     val t = Task(
                         title = title, type = guessType(title, dict).let { if (catIds.isEmpty() || it in catIds) it else Task.TYPE_EVENT }, day = day, minutes = minutes,
                         place = place, notes = notes, remind = defaultRemind(minutes), done = false, ext = ext
